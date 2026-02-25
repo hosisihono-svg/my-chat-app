@@ -1,55 +1,80 @@
 "use client";
 
-import { useEffect, useRef, KeyboardEvent, FormEvent, useState } from "react";
-import { useChat, type Message as ChatMessage } from "ai/react";
+import {
+  useEffect,
+  useRef,
+  useCallback,
+  useState,
+  KeyboardEvent,
+  FormEvent,
+} from "react";
+import { useChat, type UIMessage } from "@ai-sdk/react";
 import { supabase } from "@/lib/supabase/client";
 import type { User } from "@supabase/supabase-js";
 
 const INITIAL_ASSISTANT_MESSAGE =
   "こんにちは！このチャットは OpenAI API（Vercel AI SDK 経由）と連携しています。画面下の入力欄からメッセージを送ると、ストリーミングで返答が表示されます。";
 
+const INITIAL_MESSAGES: UIMessage[] = [
+  {
+    id: "assistant-initial",
+    role: "assistant",
+    parts: [{ type: "text", text: INITIAL_ASSISTANT_MESSAGE }],
+  },
+];
+
+type Conversation = {
+  id: string;
+  title: string | null;
+  created_at: string;
+};
+
+// UIMessage から表示用テキストを取得するヘルパー
+function getMessageText(message: UIMessage): string {
+  return message.parts
+    .filter(
+      (part): part is { type: "text"; text: string } => part.type === "text"
+    )
+    .map((part) => part.text)
+    .join("");
+}
+
 export default function Home() {
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-
-  type Conversation = {
-    id: string;
-    title: string | null;
-    created_at: string;
-  };
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<
     string | null
   >(null);
   const [isSaving, setIsSaving] = useState(false);
-  const lastSavedAssistantIdRef = useRef<string | null>(null);
 
-  const {
-    messages,
-    input,
-    handleInputChange,
-    handleSubmit,
-    isLoading,
-    error,
-    setMessages,
-  } = useChat({
-    api: "/api/chat",
-    initialMessages: [
-      {
-        id: "assistant-initial",
-        role: "assistant",
-        content: INITIAL_ASSISTANT_MESSAGE,
-      },
-    ],
+  // 入力状態を自分で管理（v5 では useChat が管理しない）
+  const [input, setInput] = useState("");
+
+  const savedCountRef = useRef(0);
+
+  const chatResult = useChat({
+    messages: INITIAL_MESSAGES,
   });
+
+  const messages = chatResult.messages;
+  const sendMessage = chatResult.sendMessage;
+  const stop = chatResult.stop;
+  const status = chatResult.status;
+  const setMessages = chatResult.setMessages;
+
+  const isLoading = status === "streaming" || status === "submitted";
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
-  // 認証状態の取得
+  // ─── 認証状態の取得（クリーンアップを正しく実装） ───
   useEffect(() => {
+    let subscription: { unsubscribe: () => void } | null = null;
+
     const initAuth = async () => {
       const {
         data: { session },
@@ -57,21 +82,22 @@ export default function Home() {
       setUser(session?.user ?? null);
       setAuthLoading(false);
 
-      const {
-        data: { subscription },
-      } = supabase.auth.onAuthStateChange((_event, newSession) => {
-        setUser(newSession?.user ?? null);
-      });
-
-      return () => {
-        subscription.unsubscribe();
-      };
+      const { data } = supabase.auth.onAuthStateChange(
+        (_event, newSession) => {
+          setUser(newSession?.user ?? null);
+        }
+      );
+      subscription = data.subscription;
     };
 
     void initAuth();
+
+    return () => {
+      subscription?.unsubscribe();
+    };
   }, []);
 
-  // 会話一覧の取得
+  // ─── 会話一覧の取得 ───
   useEffect(() => {
     if (!user) {
       setConversations([]);
@@ -94,54 +120,73 @@ export default function Home() {
     void loadConversations();
   }, [user]);
 
-  // メッセージのスクロール制御
+  // ─── メッセージのスクロール制御 ───
   useEffect(() => {
     if (!messagesEndRef.current) return;
     messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // ─── メッセージ送信 ───
+  const handleSubmit = useCallback(
+    (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      if (!user || !input.trim() || isLoading) return;
+
+      sendMessage({ text: input.trim() });
+      setInput("");
+    },
+    [user, input, isLoading, sendMessage]
+  );
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      // textarea 内で Enter で送信したいので、フォーム送信をトリガー
-      handleSubmit(event as unknown as FormEvent<HTMLFormElement>);
+      const form = event.currentTarget.closest("form");
+      if (form) {
+        form.requestSubmit();
+      }
     }
   };
 
-  // ストリーミング完了後に Supabase に会話を保存
+  // ─── 新しいメッセージだけを保存（重複・無限ループ防止） ───
   useEffect(() => {
+    if (!user) return;
+    if (isLoading) return;
+    if (messages.length === 0) return;
+
+    const last = messages[messages.length - 1];
+    if (last.role !== "assistant") return;
+    if (last.id === "assistant-initial") return;
+
+    const unsavedMessages = messages.slice(savedCountRef.current);
+    if (unsavedMessages.length === 0) return;
+
+    savedCountRef.current = messages.length;
+
     const persistChat = async () => {
-      if (!user) return;
-      if (!messages.length) return;
-      if (isLoading) return;
-
-      const last = messages[messages.length - 1];
-      if (last.role !== "assistant") return;
-      if (last.id === lastSavedAssistantIdRef.current) return;
-
-      lastSavedAssistantIdRef.current = last.id;
       setIsSaving(true);
 
       try {
         let conversationId = selectedConversationId;
 
         if (!conversationId) {
-          const firstUserMessage = messages.find(
-            (m) => m.role === "user",
-          )?.content;
-          const title =
-            firstUserMessage?.slice(0, 30) ?? "新しいチャット（タイトル未設定）";
+          const firstUserMessage = unsavedMessages.find(
+            (m) => m.role === "user"
+          );
+          const firstUserText = firstUserMessage
+            ? getMessageText(firstUserMessage)
+            : "";
+          if (!firstUserText) return;
+
+          const title = firstUserText.slice(0, 30);
 
           const { data, error } = await supabase
             .from("conversations")
-            .insert({
-              user_id: user.id,
-              title,
-            })
+            .insert({ user_id: user.id, title })
             .select("id, title, created_at")
             .single();
 
-          if (error) {
+          if (error || !data) {
             console.error("Failed to create conversation", error);
             return;
           }
@@ -151,15 +196,19 @@ export default function Home() {
           setConversations((prev) => [data, ...prev]);
         }
 
-        const rows = messages.map((m) => ({
-          conversation_id: conversationId,
-          role: m.role,
-          content: m.content,
-        }));
+        const rows = unsavedMessages
+          .filter((m) => m.id !== "assistant-initial")
+          .map((m) => ({
+            conversation_id: conversationId,
+            role: m.role,
+            content: getMessageText(m),
+          }));
+
+        if (rows.length === 0) return;
 
         const { error: insertError } = await supabase
           .from("messages")
-          .upsert(rows);
+          .insert(rows);
 
         if (insertError) {
           console.error("Failed to save messages", insertError);
@@ -170,7 +219,8 @@ export default function Home() {
     };
 
     void persistChat();
-  }, [messages, isLoading, selectedConversationId, user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, isLoading, user]);
 
   const handleConversationClick = async (conversationId: string) => {
     setSelectedConversationId(conversationId);
@@ -186,29 +236,25 @@ export default function Home() {
       return;
     }
 
-    const restoredMessages: ChatMessage[] = data.map((m, index) => ({
+    const restoredMessages: UIMessage[] = data.map((m, index) => ({
       id: `${conversationId}-${index}`,
-      role: m.role as ChatMessage["role"],
-      content: m.content,
+      role: m.role as UIMessage["role"],
+      parts: [{ type: "text" as const, text: m.content }],
     }));
 
     setMessages(restoredMessages);
+    savedCountRef.current = restoredMessages.length;
   };
 
   const handleNewChat = () => {
     setSelectedConversationId(null);
-    lastSavedAssistantIdRef.current = null;
-    setMessages([
-      {
-        id: "assistant-initial",
-        role: "assistant",
-        content: INITIAL_ASSISTANT_MESSAGE,
-      },
-    ]);
+    savedCountRef.current = 0;
+    setMessages([...INITIAL_MESSAGES]);
   };
 
   const handleSignUp = async () => {
     if (!email || !password) return;
+    setAuthError(null);
     setAuthLoading(true);
     const { data, error } = await supabase.auth.signUp({
       email,
@@ -217,20 +263,20 @@ export default function Home() {
     setAuthLoading(false);
 
     if (error) {
-      console.error("Sign up error", error);
-      alert(`サインアップに失敗しました: ${error.message}`);
+      setAuthError(`サインアップに失敗しました: ${error.message}`);
       return;
     }
 
     if (!data.session) {
-      alert(
-        "確認メールを送信しました。メール内のリンクを開いてから再度ログインしてください。",
+      setAuthError(
+        "確認メールを送信しました。メール内のリンクを開いてから再度ログインしてください。"
       );
     }
   };
 
   const handleSignIn = async () => {
     if (!email || !password) return;
+    setAuthError(null);
     setAuthLoading(true);
     const { error } = await supabase.auth.signInWithPassword({
       email,
@@ -239,8 +285,7 @@ export default function Home() {
     setAuthLoading(false);
 
     if (error) {
-      console.error("Sign in error", error);
-      alert(`ログインに失敗しました: ${error.message}`);
+      setAuthError(`ログインに失敗しました: ${error.message}`);
     }
   };
 
@@ -249,13 +294,8 @@ export default function Home() {
     setUser(null);
     setConversations([]);
     setSelectedConversationId(null);
-    setMessages([
-      {
-        id: "assistant-initial",
-        role: "assistant",
-        content: INITIAL_ASSISTANT_MESSAGE,
-      },
-    ]);
+    savedCountRef.current = 0;
+    setMessages([...INITIAL_MESSAGES]);
   };
 
   return (
@@ -275,7 +315,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={handleSignOut}
-                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs font-medium hover:border-zinc-500 hover:bg-zinc-800 transition"
+                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs font-medium transition hover:border-zinc-500 hover:bg-zinc-800"
               >
                 ログアウト
               </button>
@@ -299,6 +339,9 @@ export default function Home() {
                 placeholder="パスワード"
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs outline-none placeholder:text-zinc-600 focus:border-emerald-500"
               />
+              {authError && (
+                <p className="text-[10px] text-amber-400">{authError}</p>
+              )}
               <div className="flex gap-2">
                 <button
                   type="button"
@@ -323,7 +366,7 @@ export default function Home() {
 
         <button
           type="button"
-          className="mb-4 flex items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm font-medium hover:border-zinc-500 hover:bg-zinc-800 transition"
+          className="mb-4 flex items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm font-medium transition hover:border-zinc-500 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
           onClick={handleNewChat}
           disabled={!user}
         >
@@ -391,7 +434,8 @@ export default function Home() {
                 ChatGPT ライクなチャット
               </h1>
               <p className="text-xs text-zinc-500 md:text-sm">
-                UI やロジックを拡張して、独自の AI チャットアプリに発展させられます。
+                UI やロジックを拡張して、独自の AI
+                チャットアプリに発展させられます。
               </p>
             </div>
             <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-300">
@@ -401,7 +445,7 @@ export default function Home() {
 
           {/* メッセージリスト */}
           <section className="flex-1 space-y-4 overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900/40 p-3 md:p-4">
-            {messages.map((message: ChatMessage) => (
+            {messages.map((message: UIMessage) => (
               <div
                 key={message.id}
                 className={`flex w-full ${
@@ -416,7 +460,7 @@ export default function Home() {
                   }`}
                 >
                   <p className="whitespace-pre-wrap leading-relaxed">
-                    {message.content}
+                    {getMessageText(message)}
                   </p>
                 </div>
               </div>
@@ -433,7 +477,6 @@ export default function Home() {
                 </div>
               </div>
             )}
-
             <div ref={messagesEndRef} />
           </section>
 
@@ -444,24 +487,29 @@ export default function Home() {
           >
             <textarea
               value={input}
-              onChange={handleInputChange}
+              onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               rows={2}
-              placeholder="メッセージを入力して Enter で送信（改行は Shift + Enter）"
-              className="w-full resize-none border-none bg-transparent text-sm text-zinc-50 outline-none placeholder:text-zinc-500 md:text-base"
+              placeholder={
+                user
+                  ? "メッセージを入力して Enter で送信（改行は Shift + Enter）"
+                  : "ログインしてからメッセージを送信できます"
+              }
+              disabled={!user}
+              className="w-full resize-none border-none bg-transparent text-sm text-zinc-50 outline-none placeholder:text-zinc-500 disabled:cursor-not-allowed disabled:opacity-60 md:text-base"
             />
             <div className="mt-2 flex items-center justify-between gap-3">
               <p className="text-[10px] text-zinc-500 md:text-xs">
                 このベース実装を元に、プロンプト設計やツール呼び出しなどを拡張できます。
               </p>
-              {error && (
+              {status === "error" && (
                 <p className="text-[10px] text-red-400 md:text-xs">
-                  エラー: {error.message}
+                  エラーが発生しました
                 </p>
               )}
               <button
                 type="submit"
-                disabled={!input.trim() || isLoading}
+                disabled={!user || !input.trim() || isLoading}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-emerald-950 shadow-sm transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60 md:px-4 md:py-2 md:text-sm"
               >
                 送信

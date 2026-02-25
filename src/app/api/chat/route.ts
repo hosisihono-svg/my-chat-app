@@ -14,7 +14,7 @@ export async function POST(request: Request) {
         "あなたは日本語で丁寧に応答するアシスタントです。できるだけ分かりやすく、簡潔に説明してください。",
     });
 
-    return result.toDataStreamResponse();
+    return result.toUIMessageStreamResponse();
   } catch (error) {
     console.error("Chat API error:", error);
     return new Response(
@@ -31,4 +31,3 @@ export async function POST(request: Request) {
     );
   }
 }
-
